@@ -1,0 +1,8 @@
+# Tools used by the tests and the local checks (not installed in the image).
+# semgrep is deliberately not listed here: it pins some of the same libraries
+# as the application, so it is installed in its own environment
+# (see `make semgrep` and the sast-semgrep CI job).
+pytest==9.2.0
+bandit==1.9.4
+pip-audit==2.10.1
+yamllint==1.38.0
