@@ -14,6 +14,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Unprivileged user with a fixed numeric id (Kubernetes runAsNonRoot needs a
 # numeric id to verify), a writable data directory, and no pip at runtime.
+# Debian security updates published after the base image was built are applied
+# here; the Trivy image scan fails the build when a fixed package is missing.
+RUN apt-get update \
+    && apt-get upgrade --yes \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app \
     && mkdir /data \
