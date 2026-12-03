@@ -1,0 +1,14 @@
+# Runtime dependencies. Every package, including transitive ones, is pinned
+# to an exact version so that builds are repeatable and pip-audit checks
+# exactly what ships in the image.
+Flask==3.1.3
+PyJWT==2.15.1
+gunicorn==27.0.1
+
+# Transitive dependencies of Flask
+blinker==1.9.0
+click==8.5.1
+itsdangerous==2.2.0
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+Werkzeug==3.1.9
