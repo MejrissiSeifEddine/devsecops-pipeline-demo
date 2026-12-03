@@ -1,0 +1,7 @@
+# Start from "ignore everything" and allow only what the image needs.
+*
+!app
+!wsgi.py
+!requirements.txt
+**/__pycache__/
+**/*.pyc
