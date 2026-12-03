@@ -1,0 +1,263 @@
+---
+name: security-pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly run: new CVEs are published for code that has not changed.
+    - cron: "17 5 * * 1"
+
+# The token given to every job can only read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # "shell: bash" makes GitHub run steps with "-eo pipefail", so a failing
+    # tool still fails the step when its output is piped into tee.
+    shell: bash
+
+env:
+  PYTHON_VERSION: "3.13"
+  IMAGE: notes-api:${{ github.sha }}
+
+jobs:
+  # 1. Does the application still behave correctly and enforce its own rules?
+  unit-tests:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install dependencies
+        run: pip install --requirement requirements.txt --requirement requirements-dev.txt
+      - name: Run pytest
+        run: |
+          mkdir -p reports
+          python -m pytest --junitxml=reports/pytest.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pytest-report
+          path: reports/
+          if-no-files-found: warn
+
+  # 2. Has a credential been committed, now or earlier in the history?
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # gitleaks-action lists the commits of a pull request through the API.
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history, so every commit in the pushed range can be scanned.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Commenting on pull requests would need write permission.
+          GITLEAKS_ENABLE_COMMENTS: "false"
+
+  # 3a. Static analysis of the Python source with bandit.
+  sast-bandit:
+    name: SAST (bandit)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install bandit
+        run: pip install "$(grep '^bandit==' requirements-dev.txt)"
+      - name: Run bandit
+        run: |
+          mkdir -p reports
+          bandit --recursive app wsgi.py | tee reports/bandit.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bandit-report
+          path: reports/
+          if-no-files-found: warn
+
+  # 3b. Static analysis with semgrep (community Python, Flask and JWT rules).
+  sast-semgrep:
+    name: SAST (semgrep)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install semgrep
+        run: pip install semgrep==1.188.0
+      - name: Run semgrep
+        run: |
+          mkdir -p reports
+          semgrep scan --config p/python --config p/flask --config p/jwt \
+            --error --metrics=off --sarif-output=reports/semgrep.sarif \
+            app wsgi.py
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: semgrep-report
+          path: reports/
+          if-no-files-found: warn
+
+  # 4. Do the pinned dependencies have known vulnerabilities?
+  dependency-audit:
+    name: Dependency audit (pip-audit)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install pip-audit
+        run: pip install "$(grep '^pip-audit==' requirements-dev.txt)"
+      - name: Run pip-audit
+        run: |
+          mkdir -p reports
+          pip-audit --requirement requirements.txt --strict | tee reports/pip-audit.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pip-audit-report
+          path: reports/
+          if-no-files-found: warn
+
+  # 5. Does the Dockerfile follow the usual hardening rules?
+  dockerfile-lint:
+    name: Dockerfile lint (hadolint)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+  # 6. Build the image and look for known vulnerabilities inside it.
+  image-scan:
+    name: Image build and scan (Trivy)
+    runs-on: ubuntu-24.04
+    needs: [unit-tests, dockerfile-lint]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build --tag "$IMAGE" .
+      - name: Scan image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}
+          severity: HIGH,CRITICAL
+          # Only fail on findings that have a fix available to install.
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+          output: trivy-image.txt
+      - name: Show report
+        if: always()
+        run: cat trivy-image.txt || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: trivy-image-report
+          path: trivy-image.txt
+          if-no-files-found: warn
+
+  # 7. Are the Dockerfile and the Kubernetes manifests misconfigured?
+  iac-scan:
+    name: Manifest scan (Trivy config)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Scan Dockerfile and k8s manifests
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          skip-dirs: .cache
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          format: table
+          output: trivy-config.txt
+      - name: Show report
+        if: always()
+        run: cat trivy-config.txt || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: trivy-config-report
+          path: trivy-config.txt
+          if-no-files-found: warn
+
+  # 8. Start the real container and probe it from the outside.
+  #    Informational: the report is uploaded but alerts do not fail the build.
+  dast:
+    name: DAST (OWASP ZAP baseline)
+    runs-on: ubuntu-24.04
+    needs: [image-scan]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build --tag "$IMAGE" .
+      - name: Start the container with the same restrictions as in Kubernetes
+        run: |
+          docker run --detach --name notes-api --publish 8000:8000 \
+            --read-only --tmpfs /data:uid=10001,gid=10001 \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --env SECRET_KEY="$(openssl rand -hex 32)" \
+            "$IMAGE"
+      - name: Wait until the API answers
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:8000/healthz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "API did not become healthy" >&2
+          exit 1
+      - name: ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.15.0
+        with:
+          target: http://localhost:8000
+          # The job token is read-only, so ZAP must not try to open an issue.
+          allow_issue_writing: false
+          fail_action: false
+          artifact_name: zap-baseline-report
+      - name: Container logs
+        if: always()
+        run: docker logs notes-api || true

@@ -1,0 +1,9 @@
+---
+extends: default
+
+rules:
+  line-length:
+    max: 120
+  truthy:
+    # GitHub Actions uses the key "on", which yamllint reads as a boolean.
+    check-keys: false
