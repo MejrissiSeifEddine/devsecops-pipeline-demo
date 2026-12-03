@@ -188,6 +188,10 @@ This is a demonstration, not a production service.
   Python dependencies are pinned by version without `--require-hashes`. The
   image is not signed, no SBOM is produced, and nothing is pushed to a
   registry.
+- **Secret scan on rewritten history.** On a push, gitleaks scans the commits
+  between the previous and the new head. After a force-push, or on the first
+  push of a branch, the previous head does not exist and the job fails without
+  scanning; the next normal push scans correctly.
 - **No deployment stage.** The pipeline stops after scanning. The Kubernetes
   manifests are checked statically; the pipeline does not apply them to a
   cluster.
